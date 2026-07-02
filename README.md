@@ -29,7 +29,7 @@ Most Claude-to-Codex bridges fire one prompt and return one answer. A threaded c
 ## Install
 
 ```bash
-git clone https://github.com/brodskysimcha-netizen/claude-codex-groupchat ~/.claude/skills/codex
+git clone https://github.com/skyblueso/claude-codex-groupchat ~/.claude/skills/codex
 chmod +x ~/.claude/skills/codex/codex-bridge.sh
 ~/.claude/skills/codex/codex-bridge.sh check
 ```
