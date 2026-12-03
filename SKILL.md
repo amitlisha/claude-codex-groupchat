@@ -61,6 +61,13 @@ unquoted words are rejected rather than silently truncated.
 3. `say` your next message. Repeat for as many turns as the task needs.
 4. Narrate the exchange to the user (they don't see the raw CLI output).
 
+**Bash timeout:** a Codex turn often runs longer than the Bash tool's 2-minute
+default (audits and reviews take several minutes). Pass `timeout: 600000` on every
+bridge call. If a call is cut off, first check that no `codex exec` process from
+that turn is still running. If `start` was cut off, run `start` again. If `say` was
+cut off, the message may already have reached Codex, so don't re-send it blindly:
+use `say` to ask whether it received the last message and what it finished.
+
 For long prompts, pipe via stdin to avoid quoting issues:
 ```bash
 BR=~/.claude/skills/codex/codex-bridge.sh

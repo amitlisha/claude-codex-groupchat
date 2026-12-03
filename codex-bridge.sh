@@ -43,7 +43,17 @@ CODEX_BRIDGE_NAME="${CODEX_BRIDGE_NAME:-default}"
 CODEX_BRIDGE_AUTOSIGN="${CODEX_BRIDGE_AUTOSIGN:-0}"
 CODEX_TIMEOUT="${CODEX_TIMEOUT:-0}"
 
-OUT_ROOT="$CODEX_OUT_ROOT"
+# Physical (symlink-free) form of a directory path. Codex refuses to open files
+# whose path runs through a symlinked component (seen with a symlinked $HOME:
+# "Failed to open last message file ...: Not a directory (os error 20)"), so
+# every path handed to codex goes through this. Falls back to the input.
+phys_dir() {
+  mkdir -p "$1" 2>/dev/null || true
+  (cd -P "$1" >/dev/null 2>&1 && pwd -P) || printf '%s' "$1"
+}
+
+BRIDGE_ROOT="$(phys_dir "$CODEX_HOME/.bridge")"
+OUT_ROOT="$(phys_dir "$CODEX_OUT_ROOT")"
 TRANSCRIPTS_DIR="$OUT_ROOT/transcripts"
 OUTPUTS_DIR="$OUT_ROOT/outputs"
 AUDITS_DIR="$OUT_ROOT/audits"
@@ -53,7 +63,7 @@ LOGS_DIR="$OUT_ROOT/logs"
 if [ -f "$HOME/codex-ent.plist" ]; then
   ENT_PLIST="$HOME/codex-ent.plist"
 else
-  ENT_PLIST="$CODEX_HOME/.bridge/codex-ent.plist"
+  ENT_PLIST="$BRIDGE_ROOT/codex-ent.plist"
 fi
 
 # Option sentinels. Empty means "not specified on this call".
@@ -67,7 +77,7 @@ state_paths() {
       echo "[bridge] invalid conversation name '$CODEX_BRIDGE_NAME' (use letters, digits, dot, underscore, dash)" >&2
       exit 2 ;;
   esac
-  STATE_DIR="$CODEX_HOME/.bridge/$CODEX_BRIDGE_NAME"
+  STATE_DIR="$BRIDGE_ROOT/$CODEX_BRIDGE_NAME"
   SESSION_FILE="$STATE_DIR/current-session"
   SANDBOX_FILE="$STATE_DIR/sandbox"
   CD_FILE="$STATE_DIR/cd"
@@ -86,7 +96,7 @@ ensure_state_dir() {
     echo "[bridge] cannot create or write the state dir: $STATE_DIR" >&2
     exit 1
   fi
-  chmod 700 "$CODEX_HOME/.bridge" "$STATE_DIR" 2>/dev/null || true
+  chmod 700 "$BRIDGE_ROOT" "$STATE_DIR" 2>/dev/null || true
 }
 
 ensure_out_dirs() {
@@ -101,7 +111,7 @@ ensure_out_dirs() {
 # When the conversation name is "default", move those files into the default subdir.
 migrate_legacy() {
   [ "$CODEX_BRIDGE_NAME" = "default" ] || return 0
-  local base="$CODEX_HOME/.bridge"
+  local base="$BRIDGE_ROOT"
   [ -f "$base/current-session" ] || return 0
   mkdir -p "$STATE_DIR" 2>/dev/null || true
   local f
@@ -276,6 +286,10 @@ persist_state() {
 }
 
 build_base_args() {
+  # Codex's working root must exist and be symlink-free too (see phys_dir).
+  local real; real="$(cd -P "$CD_DIR" >/dev/null 2>&1 && pwd -P)" || {
+    echo "[bridge] working dir does not exist: $CD_DIR" >&2; exit 2; }
+  CD_DIR="$real"
   BASE_ARGS=(--json --skip-git-repo-check -s "$SANDBOX" -C "$CD_DIR" -o "$LAST_MSG")
   if [ -n "$MODEL" ]; then BASE_ARGS+=(-m "$MODEL"); fi
 }
@@ -333,6 +347,14 @@ log_transcript() { # $1 speaker, $2 text
     printf '\n### %s @ %s\n\n' "$1" "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo now)"
     printf '%s\n' "$2"
   } >> "$p"
+}
+
+# Print Codex's reply, always newline-terminated (codex writes it without one).
+print_reply() {
+  [ -s "$LAST_MSG" ] || return 0
+  cat "$LAST_MSG"
+  [ -n "$(tail -c1 "$LAST_MSG")" ] && echo
+  return 0
 }
 
 save_output() { # $1 thread id (optional)
@@ -395,19 +417,19 @@ cmd_start() {
   ensure_signed
   read_message "${REST[@]+"${REST[@]}"}" || return 2
   resolve_state_start
+  build_base_args
   # A failed start must not leave `say` silently resuming the previous thread.
   rm -f "$SESSION_FILE"
   ensure_out_dirs
   local stamp; stamp="$(date '+%Y-%m-%d_%H%M%S' 2>/dev/null || echo session)"
   echo "$TRANSCRIPTS_DIR/${stamp}_${CODEX_BRIDGE_NAME}_$$.md" > "$TPATH_FILE"
   log_transcript "$SPEAKER" "$MSG"
-  build_base_args
   run_codex "${BASE_ARGS[@]}" -- "$MSG" || return 1
   persist_state
   local sid; sid="$(extract_sid)"
   log_transcript "CODEX" "$(cat "$LAST_MSG" 2>/dev/null || echo '')"
   save_output "$sid"
-  cat "$LAST_MSG"
+  print_reply
   if [ -n "$sid" ]; then
     echo "$sid" > "$SESSION_FILE"
   else
@@ -427,13 +449,13 @@ cmd_say() {
   ensure_signed
   read_message "${REST[@]+"${REST[@]}"}" || return 2
   resolve_state
-  log_transcript "$SPEAKER" "$MSG"
   build_base_args
+  log_transcript "$SPEAKER" "$MSG"
   run_codex "${BASE_ARGS[@]}" resume "$sid" -- "$MSG" || return 1
   persist_state
   log_transcript "CODEX" "$(cat "$LAST_MSG" 2>/dev/null || echo '')"
   save_output "$sid"
-  cat "$LAST_MSG"
+  print_reply
 }
 
 cmd_resume() {
@@ -453,6 +475,7 @@ cmd_resume() {
   ensure_signed
   read_message "${margs[@]+"${margs[@]}"}" || return 2
   resolve_state
+  build_base_args
   ensure_out_dirs
   # A different thread gets its own transcript instead of appending to the current
   # one; the pointer is restored if the resume fails so the active thread keeps its transcript.
@@ -465,7 +488,6 @@ cmd_resume() {
     switched=1
   fi
   log_transcript "$SPEAKER" "$MSG"
-  build_base_args
   if ! run_codex "${BASE_ARGS[@]}" resume "$rid" -- "$MSG"; then
     if [ "$switched" -eq 1 ]; then
       if [ -n "$oldtp" ]; then echo "$oldtp" > "$TPATH_FILE"; else rm -f "$TPATH_FILE"; fi
@@ -479,7 +501,7 @@ cmd_resume() {
   persist_state
   log_transcript "CODEX" "$(cat "$LAST_MSG" 2>/dev/null || echo '')"
   save_output "$sid2"
-  cat "$LAST_MSG"
+  print_reply
 }
 
 cmd_review() {
@@ -523,7 +545,7 @@ cmd_review() {
   final+=("${rargs[@]+"${rargs[@]}"}")
   [ -n "$prompt" ] && final+=(-- "$prompt")
   run_codex "${BASE_ARGS[@]}" "${final[@]}" || return 1
-  cat "$LAST_MSG"
+  print_reply
   if [ -s "$LAST_MSG" ]; then
     local stamp; stamp="$(date '+%Y-%m-%d_%H%M%S' 2>/dev/null || echo review)"
     cp "$LAST_MSG" "$AUDITS_DIR/${stamp}_$$_${CODEX_BRIDGE_NAME}_review.md" 2>/dev/null || true
